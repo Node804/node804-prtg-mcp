@@ -1,0 +1,76 @@
+# Changelog
+
+## 2.0.0 — unreleased
+
+Rebuilt on the node804 suite layout (hpe-msa / vcenter pattern). Breaking:
+package renamed `prtg-mcp` → `node804-prtg`, console script `node804-prtg`,
+tool names and shapes changed.
+
+### Fixed (from 1.0.0)
+- Server did not import: it used the old `mcp_toolkit` package name, which was
+  also missing from the dependencies.
+- API key leaked into logs: httpx logged every request URL, which carried
+  `apitoken=`. The key now travels in an `Authorization: Bearer` header, httpx
+  logging is pinned to WARNING, and every error string is redacted.
+- Every write tool reported failure even when PRTG applied the change: action
+  endpoints return HTML / 302 and were parsed as JSON. Clone lost the new id.
+- Timed pause was silently indefinite (`duration` sent to `pause.htm`); now
+  uses `pauseobjectfor.htm`.
+- `get_alerts` / tag search made one call per status/tag and broke paging; now
+  one query with repeated filters (PRTG ORs them).
+- History claimed a 24 h default it did not apply; now defaults the window,
+  picks an averaging interval, enforces the 40-day raw limit and the
+  5-per-minute historic-data limit, and adds per-channel stats.
+- Missing env vars crashed the server at import instead of reporting through
+  `server_status` / tool errors.
+
+### Added
+- `get_health_summary` (problems-only, `healthy` / `problems_found` / `incomplete`),
+  `check_connectivity`, `list_servers`, `list_probes`, `get_device` with its
+  problem sensors, `query_logs` with relative or absolute windows.
+- Server instructions (status meanings, paused ≠ healthy, untrusted text, limits).
+- Multi-server config file with API keys in the OS keychain; env fallback.
+- Lean row shaping (one value per column, friendly names, `*_untrusted`).
+- Name-or-id object references with `ambiguous` candidates.
+- Write tools verify the result (`status_after`, `verified`) and refuse no-ops.
+- Tests (respx), ruff, strict mypy, the `prtg-engineer` skill.
+
+- Noise and trend analysis: `find_flapping_sensors` (short blips that recover
+  before a delayed trigger fires), `find_recurring_alarms` (repeat problems,
+  time-of-day pattern, `worsening` list), `get_sensor_trend` (linear fit and
+  time-to-limit).
+- Notification coverage: `list_notification_templates`,
+  `get_notification_triggers` (own and inherited, Down verdict and delay),
+  `find_unnotified_sensors`, `find_sensors_without_limits`.
+- `PRTG_MAX_CONCURRENCY` caps in-flight requests per server (default 6).
+
+### Removed
+- `create_sensor`, `delete_sensor`, `clone_sensor`, `set_sensor_property`
+  (unverified v2 endpoints; read-first until a write surface is designed),
+  `clear_cache` (no response cache any more), `smithery.yaml`.
+
+### Verified against a live PRTG (26.4.126, 2026-12-06)
+`scripts/live_check.py` (read-only) passes every probe and READ tool. What the
+live core showed, and the fixes made for it:
+- **Auth:** the v1 API (`/api/*.htm|json` on the web server) rejects the Bearer
+  header with 401 and takes the key as `apitoken=` — Bearer belongs to the
+  separate v2 API on the application server (port 1616). New default
+  `PRTG_AUTH=auto` tries the header, falls back to `apitoken=` on 401 and
+  remembers per server.
+- **Probes:** `content=probenode` returns the whole object tree (system nodes,
+  users, reports, sensors). Probe queries now filter `filter_basetype=probe`;
+  object lookup dedupes by id (an id was reported "ambiguous").
+- **Message log:** `datetime_raw` is an OLE date in **UTC**; the display text and
+  `filter_dstart`/`filter_dend` are server-local. Log times are now shifted to
+  server-local per row and keep sub-second precision (Warning and Up are often
+  logged in the same second). `treesize` ignores date filters and caps at
+  1,000,000, so truncation is now "stopped at max_events", not a treesize compare.
+  Status text is `Up` / `Down` / `Warning` / `Notification Info` / … as assumed.
+- **Triggers:** `content` is a JSON object while `content_raw` is `""`; the
+  row `objid` is not the defining object — `objectlink` is. Template refs carry
+  a third field (`1234|Name|exe:EXE`).
+- **Limits:** `limitmode` is text ("Enable alerting based on limits" /
+  "Disable limits"), not 0/1. Channel names can be double-escaped (`&amp;amp;`).
+- **History:** averaged `historicdata` rows label time as a range
+  (`6:20:00 PM - 6:25:00 PM`); the trend tool now parses the start.
+- `getstatus.htm`: unresolved tags such as `(Tag histcalc unknown)` are dropped.

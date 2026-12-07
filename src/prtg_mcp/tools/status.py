@@ -1,0 +1,119 @@
+"""Diagnostic tools: server_status, list_servers, check_connectivity."""
+
+from __future__ import annotations
+
+from typing import Any, Final
+
+from node804_mcp_toolkit import AuditSink, Mode, describe_tls
+
+from .. import __version__
+from ..client import PRTGClient, PRTGError, auth_mode, cached_clients
+from ..config.servers import is_multi_server, list_servers, skipped_servers
+from ..prtg import PROBE_FILTERS
+from ._common import ServerParam, ToolContext, call
+
+# Fields of /api/getstatus.htm?id=0 worth showing; anything else is noise.
+STATUS_FIELDS: Final = (
+    "Version",
+    "Clock",
+    "NewAlarms",
+    "Alarms",
+    "AckAlarms",
+    "NewMessages",
+    "PRTGUpdateAvailable",
+    "IsCluster",
+    "ClusterNodeName",
+    "LowMem",
+    "BackgroundTasks",
+    "ActivationStatusMessage",
+    "ReadOnlyUser",
+)
+
+
+async def system_status(client: PRTGClient) -> dict[str, Any]:
+    """Selected fields of ``getstatus.htm?id=0`` (version, clock, alarm counters)."""
+    data = await client.get_json("getstatus.htm", [("id", 0)])
+    # Unresolved template tags come back as text, e.g. "(Tag histcalc unknown)".
+    return {
+        k: data[k]
+        for k in STATUS_FIELDS
+        if k in data
+        and data[k] not in ("", None)
+        and not str(data[k]).startswith("(Tag ")
+    }
+
+
+async def _probe(client: PRTGClient) -> dict[str, Any]:
+    result: dict[str, Any] = {"server": client.server.name, "url": client.server.base_url}
+    try:
+        result["status"] = await system_status(client)
+    except PRTGError as err:
+        if err.kind in ("auth", "transport", "timeout"):
+            return {"reachable": False, **result, **err.as_dict()}
+        result["status_error"] = err.message
+    try:
+        rows, total = await client.table(
+            "probenode", "objid,name,status", filters=list(PROBE_FILTERS), count=50
+        )
+        result["probes"] = {"total": total, "names": [r.get("name") for r in rows][:20]}
+        _, sensors = await client.table("sensors", "objid", count=1)
+        result["visible_sensors"] = sensors
+    except PRTGError as err:
+        return {"reachable": False, **result, **err.as_dict()}
+    result["reachable"] = True
+    if result.get("visible_sensors") == 0:
+        result["warning"] = (
+            "Login worked but no sensors are visible. The API key's user probably has no "
+            "read access to the device tree."
+        )
+    if result.get("status", {}).get("ReadOnlyUser") in (False, "false"):
+        result["note"] = "The API key's user is not read-only; consider a read-only PRTG user."
+    return result
+
+
+def register_status_tools(ctx: ToolContext, *, audit_sink: AuditSink) -> None:
+    @ctx.gate.tool(ctx.mcp, required=Mode.READ)
+    async def server_status() -> dict[str, Any]:
+        """This MCP server's own posture: mode, tools, TLS, auth mode, audit, servers.
+
+        Makes no network call. Use check_connectivity to test a PRTG server.
+        """
+        summary = ctx.gate.summary()
+        return {
+            "version": __version__,
+            "mode": summary["mode"],
+            "tools_enabled": summary["tools_enabled"],
+            "tools_blocked": summary["tools_blocked"],
+            "blocked_tools": summary["blocked_tools"],
+            "writes_available": ctx.gate.allows(Mode.STANDARD),
+            "tls": describe_tls(ctx.tls),
+            "auth": auth_mode(),
+            "audit": audit_sink.describe(),
+            "multi_server": is_multi_server(),
+            "skipped_servers": skipped_servers() or None,
+            "sessions": {name: c.status() for name, c in cached_clients().items()},
+        }
+
+    # Python name differs so it does not shadow the imported helper.
+    @ctx.gate.tool(ctx.mcp, required=Mode.READ, tool_name="list_servers")
+    async def list_servers_tool() -> dict[str, Any]:
+        """Configured PRTG servers (no API keys). Use a name as the 'server' parameter."""
+        servers = list_servers()
+        return {
+            "count": len(servers),
+            "multi_server": is_multi_server(),
+            "servers": servers,
+            "skipped": skipped_servers() or None,
+        }
+
+    @ctx.gate.tool(ctx.mcp, required=Mode.READ)
+    async def check_connectivity(server: ServerParam = None) -> dict[str, Any]:
+        """Live test: API key accepted, PRTG version/clock/alarm counters, probes, sensor count.
+
+        Zero visible sensors with a working key means the key's PRTG user lacks
+        read rights on the device tree.
+        """
+        result = await call(ctx, server, _probe)
+        if isinstance(result, dict) and "error" in result and "reachable" not in result:
+            return {"reachable": False, **result}
+        return result

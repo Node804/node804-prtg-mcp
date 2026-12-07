@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+dist/
+build/
+*.log
+.coverage
+htmlcov/
+.env
+prtg.json
+audit*.log
+
+# Local Claude Code settings (per-machine permissions, not shared)
+.claude/settings.local.json
+
+report/
