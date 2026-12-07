@@ -43,7 +43,7 @@ async def test_query_auth_mode(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @respx.mock
-async def test_auto_auth_falls_back_to_query_on_401() -> None:
+async def test_auto_auth_falls_back_to_query_on_401(caplog: pytest.LogCaptureFixture) -> None:
     def reply(request: httpx.Request) -> httpx.Response:
         if request.url.params.get("apitoken") == API_KEY:
             return httpx.Response(200, json={"treesize": 0, "sensors": []})
@@ -61,6 +61,9 @@ async def test_auto_auth_falls_back_to_query_on_401() -> None:
     await client.table("sensors", "objid")
     assert route.call_count == 3
     assert route.calls.last.request.url.params["apitoken"] == API_KEY
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "apitoken=" in warnings[0].getMessage()
+    assert API_KEY not in caplog.text
 
 
 @respx.mock

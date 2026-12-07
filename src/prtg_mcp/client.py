@@ -49,6 +49,8 @@ from ._redact import redact_exception, redact_secrets
 from .config.servers import PRTGServer, no_server_message, resolve_server
 
 # Never let httpx/httpcore write request URLs to the log.
+_log = logging.getLogger("prtg_mcp")
+
 for _name in ("httpx", "httpcore"):
     logging.getLogger(_name).setLevel(logging.WARNING)
 
@@ -179,8 +181,18 @@ class PRTGClient:
             response = await self._send(endpoint, params)
             if response.status_code == 401 and self._auth_fallback and self.auth == "header":
                 # A 401 means PRTG did nothing, so a retry is safe even for actions.
+                # Same host, same verified TLS session: only the key's position
+                # changes. Say so loudly — the key will now appear in PRTG's (and
+                # any proxy's) request logs. PRTG_AUTH=header forbids the fallback.
                 self.auth = "query"
                 self._auth_fallback = False
+                _log.warning(
+                    "PRTG %s rejected the Bearer header (401); falling back to the "
+                    "apitoken= query parameter. The API key will appear in PRTG web-server "
+                    "request logs. Set PRTG_AUTH=query to make this explicit, or "
+                    "PRTG_AUTH=header to forbid it.",
+                    self.server.name,
+                )
                 response = await self._send(endpoint, params)
             elif response.status_code < 400:
                 self._auth_fallback = False  # header works; stop probing
