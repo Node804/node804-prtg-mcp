@@ -44,8 +44,11 @@ dev = [
     "pytest-cov>=5.0,<9.0",
     # respx mocks httpx transports so the client can be tested without a live PRTG.
     "respx>=0.21,<1.0",
+    # Pinned exactly so local, pre-commit (.pre-commit-config.yaml) and CI agree.
     "ruff==0.15.13",
     "mypy>=1.10,<2.0",
+    # Runs the git hooks in .pre-commit-config.yaml (same ruff rev as above).
+    "pre-commit>=3.5,<5.0",
 ]
 
 [build-system]
