@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Final, Literal
 
 from node804_mcp_toolkit import FieldsList, Mode, Pagination, Pattern, VerboseFlag
@@ -11,6 +11,7 @@ from pydantic import Field
 
 from ..client import PRTGClient
 from ..prtg import MESSAGE_COLUMNS, MESSAGE_DEFAULT, sub_filter
+from ..v2 import pick_dataset, series_stats, shape_timeseries
 from ._common import (
     ObjectRef,
     ServerParam,
@@ -21,6 +22,7 @@ from ._common import (
     project,
     resolve_one,
 )
+from ._v2 import prefer_v2, resolve_one_v2, sensor_channels_v2
 
 PRTG_DATE: Final = "%Y-%m-%d-%H-%M-%S"
 RAW_MAX_DAYS: Final = 40
@@ -35,6 +37,9 @@ _INPUT_FORMATS: Final = (
 TIME_NOTE: Final = (
     "Times are interpreted and returned in the PRTG server's local time zone "
     "(naive timestamps; this MCP host's clock sets defaults)."
+)
+TIME_NOTE_V2: Final = (
+    "Rows are UTC (API v2). start/end given without a zone were read as this MCP host's local time."
 )
 
 
@@ -147,7 +152,10 @@ def register_history_tools(ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Time series for every channel of a sensor, plus per-channel min/max/avg.
 
-        PRTG limits: raw data (average_seconds=0) covers at most 40 days per
+        With API v2 available and average_seconds left unset, data comes from
+        v2's predefined datasets (last 4 h / 2 days / 60 days / 365 days, the
+        smallest that reaches back to start), in UTC, with no rate limit.
+        Otherwise v1: raw data (average_seconds=0) covers at most 40 days per
         request, and historic-data calls are capped at 5 per minute — ask for
         summary_only or a wider average before looping over many sensors.
         Rows above max_rows are evenly downsampled (stats use every row).
@@ -168,7 +176,60 @@ def register_history_tools(ctx: ToolContext) -> None:
                 "error_kind": "invalid_argument",
             }
 
+        def _finish(out: dict[str, Any], rows: list[dict[str, Any]], name: Any) -> dict[str, Any]:
+            if name:
+                out["sensor_name"] = name
+            if not summary_only:
+                sampled = downsample(rows, max_rows)
+                out["rows"] = sampled
+                if len(sampled) < len(rows):
+                    out["downsampled"] = True
+            if not rows:
+                out["note"] = (
+                    "No data in this window. The sensor may be new, paused, or the window "
+                    "may predate its history — this is not proof the metric was zero."
+                )
+            return out
+
         async def run(client: PRTGClient) -> dict[str, Any]:
+            async def v2() -> dict[str, Any] | None:
+                if average_seconds is not None:
+                    return None  # v2 has fixed resolutions; an explicit average needs v1
+                start_utc, end_utc = start_dt.astimezone(UTC), end_dt.astimezone(UTC)
+                dataset = pick_dataset(start_utc, datetime.now(UTC))
+                if dataset is None:
+                    return None
+                sensor_id = as_object_id(sensor)
+                name = None
+                if sensor_id is None:
+                    found = await resolve_one_v2(client, sensor, "sensor")
+                    if isinstance(found, dict):
+                        return found
+                    sensor_id, name = found[1]["id"], found[1].get("name")
+                channels = await sensor_channels_v2(client, sensor_id)
+                names = {f"{sensor_id}.{c['id']}": str(c.get("name", c["id"])) for c in channels}
+                data, _ = await client.v2_get(f"/experimental/timeseries/{sensor_id}/{dataset}")
+                rows = shape_timeseries(
+                    data if isinstance(data, list) else [], names, start=start_utc, end=end_utc
+                )
+                stats = series_stats(rows)
+                units = {str(c.get("name")): c["unit"] for c in channels if c.get("unit")}
+                if units:
+                    stats["_units"] = units
+                out: dict[str, Any] = {
+                    "sensor_id": sensor_id,
+                    "start": start_utc.isoformat().replace("+00:00", "Z"),
+                    "end": end_utc.isoformat().replace("+00:00", "Z"),
+                    "dataset": dataset,
+                    "source_rows": len(rows),
+                    "stats": stats,
+                    "time_note": TIME_NOTE_V2,
+                }
+                return _finish(out, rows, name)
+
+            return await prefer_v2(client, v2, lambda: v1(client))
+
+        async def v1(client: PRTGClient) -> dict[str, Any]:
             sensor_id = as_object_id(sensor)
             name = None
             if sensor_id is None:
@@ -201,19 +262,7 @@ def register_history_tools(ctx: ToolContext) -> None:
                 "stats": stats,
                 "time_note": TIME_NOTE,
             }
-            if name:
-                out["sensor_name"] = name
-            if not summary_only:
-                sampled = downsample(rows, max_rows)
-                out["rows"] = sampled
-                if len(sampled) < len(rows):
-                    out["downsampled"] = True
-            if not rows:
-                out["note"] = (
-                    "No data in this window. The sensor may be new, paused, or the window "
-                    "may predate its history — this is not proof the metric was zero."
-                )
-            return out
+            return _finish(out, rows, name)
 
         return await call(ctx, server, run)
 

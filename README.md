@@ -16,6 +16,11 @@ rule.
 - **Safe secrets.** The API key goes in an `Authorization: Bearer` header, the
   httpx request log is silenced, and every error string is redacted. The key is
   kept in the OS keychain, not in a config file.
+- **API v2 first, v1 fallback.** Inventory, sensor and device detail, health
+  counts and history come from PRTG API v2 when it answers (one fast call
+  instead of many); the message log, triggers, limits and writes use v1. Every
+  result says which API answered (`api`), and a failed v2 call is retried on v1
+  with the reason in `v2_fallback`.
 - **Writes are opt-in and verified.** `PRTG_MODE=standard` adds pause, resume
   and acknowledge. Each one resolves its target first, refuses no-ops, and
   reads the object back (`status_after`, `verified`).
@@ -86,12 +91,40 @@ keyring set prtg-mcp main
 
 `keyring set prtg-mcp __default__` stores one key shared by every server
 entry. `host` may be `http://…` for a PRTG core without HTTPS (not
-recommended), and `port` is optional.
+recommended), and `port` is optional. `v2_port` (default 1616) is where PRTG
+API v2 listens on the same host; it is always HTTPS.
+
+### API v1 and v2
+
+The same API key works for both: v1 takes it as `apitoken=`, v2 as a Bearer
+header. With `PRTG_API=auto` (default) the server tries v2 first for:
+
+| Uses v2 | Stays on v1 |
+|---|---|
+| `list_sensors`, `list_devices`, `list_groups`, `list_probes`, `get_alerts` | `query_logs`, flapping / recurring analysis |
+| `get_sensor`, `get_device` | Notification triggers and audits, channel limits |
+| `get_health_summary` (sensors, probes, paused counts) | `get_sensor_trend` (limits are in display units) |
+| `get_sensor_history` when `average_seconds` is unset | `get_sensor_history` with `average_seconds`; PRTG's own status |
+| `check_connectivity` reports `api_v2` | pause, resume, acknowledge |
+
+v2 filters can't match substrings, so the server fetches a list from v2
+(status filtered by PRTG) and applies the name, group, device, probe, type
+and tag filters itself. The results match v1's `@sub` filters. v2 rows give
+times in UTC ISO format; v1 rows give the PRTG server's local time.
+`get_sensor_history` on v2 reads the smallest predefined dataset that reaches
+back far enough: 4 hours, 2 days, 60 days or 365 days. It has no
+5-per-minute limit.
+
+If v2 can't be reached, rejects the key or returns 5xx, the server uses v1
+and skips v2 for 5 minutes. A v2 error caused by the request (HTTP 400) falls
+back for that call only.
 
 | Variable | Purpose |
 |---|---|
 | `PRTG_MODE` | `read` (default) or `standard` |
 | `PRTG_AUTH` | `auto` (default: Bearer header, falls back to `apitoken=` on 401 and remembers), `header`, or `query`. PRTG 26.4 accepts only `apitoken=` |
+| `PRTG_API` | `auto` (default: API v2 first, v1 fallback), `v1` (never use v2), `v2` (no fallback; for testing) |
+| `PRTG_V2_PORT` | API v2 port when not set per server (default 1616) |
 | `PRTG_TLS_VERIFY` / `PRTG_TLS_CA` | Verify on by default; point `PRTG_TLS_CA` at your internal CA (PEM) instead of disabling. On Windows, export it from the machine store, e.g. `~/.config/prtg-mcp/internal-ca.pem` |
 | `PRTG_AUDIT_LOG` | JSON-lines audit log path |
 | `PRTG_CONFIG` | Override path for `prtg.json` |
@@ -114,12 +147,12 @@ recommended), and `port` is optional.
 ## Develop
 
 ```powershell
-.venv\Scripts\ruff check src tests
-.venv\Scripts\mypy src
-.venv\Scripts\python -m pytest -q
+python scripts/check.py
 ```
 
-Tests mock PRTG with respx; none need a live server.
+This runs ruff, mypy and pytest. The tests mock PRTG (v1 and v2) with respx,
+so none of them need a live server. `scripts/live_check.py` runs a read-only
+check against a real PRTG.
 
 ## Skill
 

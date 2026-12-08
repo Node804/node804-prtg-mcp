@@ -6,6 +6,38 @@ Rebuilt on the node804 suite layout (hpe-msa / vcenter pattern). Breaking:
 package renamed `prtg-mcp` → `node804-prtg`, console script `node804-prtg`,
 tool names and shapes changed.
 
+### API v2 first, v1 fallback
+- Read tools use PRTG API v2 where it covers the call:
+  - `list_sensors`, `list_devices`, `list_groups`, `list_probes` and `get_alerts`.
+  - `get_sensor` and `get_device`.
+  - The sensor, probe and paused checks in `get_health_summary`.
+  - `get_sensor_history`, when no averaging interval is given.
+
+  v1 still serves the message log, triggers, limits, PRTG status, trend and writes.
+- `PRTG_API` (`auto` / `v1` / `v2`); `v2_port` per server, or `PRTG_V2_PORT`
+  (default 1616).
+- Every v2-capable result carries `api`. `v2_fallback` gives the reason when v2
+  failed and v1 answered. After a connection, auth or 5xx failure, v2 is
+  skipped for 5 minutes.
+- Substring filters run client-side over v2 lists, so results match v1.
+  Status is filtered server-side, except paused, because "paused by parent"
+  has no v2 filter token.
+- `check_connectivity` reports `api_v2`: reachable, versions and object
+  counts. `server_status` shows the API mode and the v2 state of each session.
+- Checked against live PRTG 26.4.126 (application server 0.381) on 2026-12-07:
+  - v2 and v1 return the same totals, ids and order.
+  - Probes report CONNECTED where v1 reports Up.
+  - Lookup channels show their text.
+  - `down_for` counts from `lastup`, as v1 does.
+    v2's `status_since` resets when the core restarts.
+  - v2 lists answer in about 0.01–0.3 s; v1 takes about 2 s.
+
+### Development checks
+- `python scripts/check.py`: one report-only command for ruff lint, ruff
+  format check, strict mypy and pytest; non-zero on any failure (including no
+  tests collected). CI runs it on Python 3.13 and 3.14 with read-only
+  permissions. Optional pre-commit hook pins the same ruff (0.15.13).
+
 ### Fixed (from 1.0.0)
 - Server did not import: it used the old `mcp_toolkit` package name, which was
   also missing from the dependencies.

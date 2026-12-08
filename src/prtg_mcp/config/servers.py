@@ -7,7 +7,8 @@ Two configuration sources, in priority order:
        {
          "servers": [
            {"name": "main", "host": "prtg.example.local"},
-           {"name": "lab", "host": "http://prtg-lab.example.local", "port": 8080}
+           {"name": "lab", "host": "http://prtg-lab.example.local", "port": 8080,
+            "v2_port": 1616}
          ]
        }
 
@@ -23,6 +24,9 @@ Two configuration sources, in priority order:
 
 Most shops run one PRTG core; with one server the ``server`` tool parameter is
 optional. With several, tools require it so nothing silently hits the wrong one.
+
+``v2_port`` (default ``$PRTG_V2_PORT`` or 1616) is where PRTG API v2 listens;
+it is always HTTPS on the same host.
 
 ``host`` may carry a scheme: ``http://`` selects plain HTTP (PRTG's default
 install listens on 80 until a certificate is configured); otherwise HTTPS.
@@ -52,6 +56,7 @@ class PRTGServer(BaseModel):
     host: str = Field(min_length=1)
     scheme: Literal["https", "http"] = "https"
     port: int | None = Field(default=None, ge=1, le=65535)
+    v2_port: int = Field(default=1616, ge=1, le=65535)
     api_key: str = Field(min_length=1, repr=False)
 
     model_config = ConfigDict(frozen=True)
@@ -69,11 +74,17 @@ class PRTGServer(BaseModel):
         port = "" if self.port in (None, default_port) else f":{self.port}"
         return f"{self.scheme}://{self.host}{port}"
 
+    @property
+    def v2_base_url(self) -> str:
+        """PRTG API v2 lives on the application server (always HTTPS, port 1616 by default)."""
+        return f"https://{self.host}:{self.v2_port}/api/v2"
+
 
 class _FileEntry(BaseModel):
     name: str
     host: str
     port: int | None = None
+    v2_port: int | None = None
     model_config = ConfigDict(extra="ignore")
 
 
@@ -124,7 +135,14 @@ def load_server_config() -> None:
         try:
             scheme, host = _split_host(fe.host)
             _servers.append(
-                PRTGServer(name=fe.name, host=host, scheme=scheme, port=fe.port, api_key=key)
+                PRTGServer(
+                    name=fe.name,
+                    host=host,
+                    scheme=scheme,
+                    port=fe.port,
+                    v2_port=fe.v2_port or _default_v2_port(),
+                    api_key=key,
+                )
             )
         except ValueError:
             _skipped.append({"name": fe.name, "reason": "invalid entry"})
@@ -157,9 +175,23 @@ def _env_server() -> PRTGServer | None:
         port = int(raw_port) if raw_port else None
     scheme, host = _split_host(raw_host)
     try:
-        return PRTGServer(name="env", host=host, scheme=scheme, port=port, api_key=key)
+        return PRTGServer(
+            name="env",
+            host=host,
+            scheme=scheme,
+            port=port,
+            v2_port=_default_v2_port(),
+            api_key=key,
+        )
     except ValueError:
         return None
+
+
+def _default_v2_port() -> int:
+    raw = os.environ.get("PRTG_V2_PORT", "").strip()
+    if raw.isdigit() and 0 < int(raw) < 65536:
+        return int(raw)
+    return 1616
 
 
 def is_multi_server() -> bool:

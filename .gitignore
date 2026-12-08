@@ -18,3 +18,5 @@ audit*.log
 .claude/settings.local.json
 
 report/
+# Output of scripts/live_check.py: data from a real PRTG, never committed
+prtg_live_report.json

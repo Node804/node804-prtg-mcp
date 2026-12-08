@@ -7,7 +7,7 @@ from typing import Any, Final
 from node804_mcp_toolkit import AuditSink, Mode, describe_tls
 
 from .. import __version__
-from ..client import PRTGClient, PRTGError, auth_mode, cached_clients
+from ..client import PRTGClient, PRTGError, api_mode, auth_mode, cached_clients
 from ..config.servers import is_multi_server, list_servers, skipped_servers
 from ..prtg import PROBE_FILTERS
 from ._common import ServerParam, ToolContext, call
@@ -37,9 +37,7 @@ async def system_status(client: PRTGClient) -> dict[str, Any]:
     return {
         k: data[k]
         for k in STATUS_FIELDS
-        if k in data
-        and data[k] not in ("", None)
-        and not str(data[k]).startswith("(Tag ")
+        if k in data and data[k] not in ("", None) and not str(data[k]).startswith("(Tag ")
     }
 
 
@@ -61,6 +59,8 @@ async def _probe(client: PRTGClient) -> dict[str, Any]:
     except PRTGError as err:
         return {"reachable": False, **result, **err.as_dict()}
     result["reachable"] = True
+    if client.api != "v1":
+        result["api_v2"] = await _probe_v2(client)
     if result.get("visible_sensors") == 0:
         result["warning"] = (
             "Login worked but no sensors are visible. The API key's user probably has no "
@@ -69,6 +69,28 @@ async def _probe(client: PRTGClient) -> dict[str, Any]:
     if result.get("status", {}).get("ReadOnlyUser") in (False, "false"):
         result["note"] = "The API key's user is not read-only; consider a read-only PRTG user."
     return result
+
+
+async def _probe_v2(client: PRTGClient) -> dict[str, Any]:
+    """Is API v2 answering with this key? Version and object counts if so."""
+    out: dict[str, Any] = {"url": client.server.v2_base_url}
+    try:
+        version, _ = await client.v2_get("/version")
+        counts, _ = await client.v2_get("/objects/count")
+    except PRTGError as err:
+        return {
+            **out,
+            "reachable": False,
+            **err.as_dict(),
+            "note": "Read tools use API v1 while v2 is unavailable.",
+        }
+    out["reachable"] = True
+    if isinstance(version, dict):
+        out["prtg_version"] = version.get("prtg_version")
+        out["application_server_version"] = version.get("application_server_version")
+    if isinstance(counts, dict):
+        out["objects"] = {k: v for k, v in counts.items() if isinstance(v, int)}
+    return out
 
 
 def register_status_tools(ctx: ToolContext, *, audit_sink: AuditSink) -> None:
@@ -88,6 +110,7 @@ def register_status_tools(ctx: ToolContext, *, audit_sink: AuditSink) -> None:
             "writes_available": ctx.gate.allows(Mode.STANDARD),
             "tls": describe_tls(ctx.tls),
             "auth": auth_mode(),
+            "api": api_mode(),
             "audit": audit_sink.describe(),
             "multi_server": is_multi_server(),
             "skipped_servers": skipped_servers() or None,
@@ -108,7 +131,8 @@ def register_status_tools(ctx: ToolContext, *, audit_sink: AuditSink) -> None:
 
     @ctx.gate.tool(ctx.mcp, required=Mode.READ)
     async def check_connectivity(server: ServerParam = None) -> dict[str, Any]:
-        """Live test: API key accepted, PRTG version/clock/alarm counters, probes, sensor count.
+        """Live test: API key accepted, PRTG version/clock/alarm counters, probes, sensor count,
+        and whether API v2 answers (api_v2).
 
         Zero visible sensors with a working key means the key's PRTG user lacks
         read rights on the device tree.

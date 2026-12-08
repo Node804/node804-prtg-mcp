@@ -1,4 +1,17 @@
-"""Async HTTP client for the PRTG v1 HTTP API.
+"""Async HTTP client for the PRTG v1 HTTP API and API v2.
+
+``PRTG_API`` picks which API read tools use:
+
+* ``auto`` (default) — API v2 first for what it covers (inventory, status
+  counts, channels, time series), v1 for everything else and whenever a v2
+  call fails. After a connection, timeout or auth failure v2 is skipped for
+  ``V2_RETRY_SECONDS`` before it is tried again.
+* ``v1`` — never touch v2. ``v2`` — v2 where covered, errors not hidden (testing).
+
+API v2 is on the application server (``https://<host>:1616/api/v2``) and takes
+the key only as ``Authorization: Bearer <key>``. Write actions always use v1.
+
+v1 notes:
 
 Auth is a long-lived **API key** (PRTG: Setup > Account Settings > API Keys).
 ``PRTG_AUTH`` picks how it is sent:
@@ -56,6 +69,8 @@ for _name in ("httpx", "httpcore"):
 
 _DEFAULT_TIMEOUT = 30.0
 HISTORIC_LIMIT_PER_MINUTE = 5
+V2_RETRY_SECONDS = 300.0
+V2_PAGE = 3000  # PRTG API v2 maximum page size
 
 Params = Sequence[tuple[str, str | int | float | bool | None]]
 
@@ -84,6 +99,12 @@ def auth_mode() -> str:
     """``auto`` (default), ``header`` (Bearer only) or ``query`` (``apitoken=`` only)."""
     raw = os.environ.get("PRTG_AUTH", "auto").strip().lower()
     return raw if raw in ("header", "query") else "auto"
+
+
+def api_mode() -> str:
+    """``auto`` (default: v2 first, v1 fallback), ``v1`` (never v2) or ``v2`` (no fallback)."""
+    raw = os.environ.get("PRTG_API", "auto").strip().lower()
+    return raw if raw in ("v1", "v2") else "auto"
 
 
 @dataclass(frozen=True)
@@ -147,6 +168,14 @@ class PRTGClient:
         # Mode actually in use; "auto" starts on the header and may fall back.
         self.auth = "query" if configured == "query" else "header"
         self._auth_fallback = configured == "auto"
+        # API v2: "off" (v1 mode), "unknown" until first used, then "ok" or "down".
+        self.api = api_mode()
+        self._v2_http: httpx.AsyncClient | None = None
+        self.v2_state = "off" if self.api == "v1" else "unknown"
+        self._v2_retry_at = 0.0
+        self.v2_requests = 0
+        self.v2_errors = 0
+        self.v2_last_error: str | None = None
 
     # -- plumbing -------------------------------------------------------------
 
@@ -370,18 +399,151 @@ class PRTGClient:
                 out["new_object_id"] = int(match.group(1))
         return out
 
+    # -- API v2 ---------------------------------------------------------------
+
+    def v2_usable(self) -> bool:
+        """Should the next read try v2? False in v1 mode or during a failure cooldown."""
+        if self.api == "v1":
+            return False
+        if self.api == "v2" or self.v2_state != "down":
+            return True
+        return time.monotonic() >= self._v2_retry_at
+
+    def _v2_client(self) -> httpx.AsyncClient:
+        if self._v2_http is None or self._v2_http.is_closed:
+            self._v2_http = httpx.AsyncClient(
+                base_url=self.server.v2_base_url,
+                headers={"Accept": "application/json"},
+                verify=_verify_arg(self._tls),
+                timeout=_timeout(),
+                follow_redirects=False,
+                transport=self._transport,
+            )
+        return self._v2_http
+
+    def _v2_fail(self, message: str, *, kind: str, status: int | None = None) -> PRTGError:
+        message = self._redact(message)
+        self.v2_errors += 1
+        self.v2_last_error = message
+        if kind in ("transport", "timeout", "auth") or (status is not None and status >= 500):
+            # v2 is not usable from here (port closed, app server down, key not
+            # accepted): skip it for a while instead of paying for it every call.
+            self.v2_state = "down"
+            self._v2_retry_at = time.monotonic() + V2_RETRY_SECONDS
+        return PRTGError(message, kind=kind, status=status)
+
+    async def v2_get(self, path: str, params: Params | None = None) -> tuple[Any, int | None]:
+        """GET ``/api/v2{path}``. Returns ``(json, X-Total-Count)``; raises ``PRTGError``."""
+        self.v2_requests += 1
+        try:
+            async with self._limit:
+                response = await self._v2_client().get(
+                    path,
+                    params=list(params or []),
+                    headers={"Authorization": f"Bearer {self.server.api_key}"},
+                )
+        except httpx.TimeoutException as exc:
+            raise self._v2_fail(
+                f"PRTG API v2 did not answer within {_timeout():.0f}s ({exc.__class__.__name__}).",
+                kind="timeout",
+            ) from None
+        except httpx.HTTPError as exc:
+            raise self._v2_fail(
+                f"Could not reach PRTG API v2 at {self.server.v2_base_url}: "
+                f"{redact_exception(exc, self.server.api_key)}",
+                kind="transport",
+            ) from None
+        status = response.status_code
+        if status >= 400:
+            kinds = {400: "api", 401: "auth", 403: "auth", 404: "not_found"}
+            raise self._v2_fail(
+                f"PRTG API v2 returned HTTP {status} for {path}: {self._v2_error_text(response)}",
+                kind=kinds.get(status, "http"),
+                status=status,
+            )
+        data: Any = None
+        if response.content:
+            try:
+                data = response.json()
+            except ValueError:
+                raise self._v2_fail(
+                    f"PRTG API v2 returned non-JSON content for {path}.", kind="parse"
+                ) from None
+        self.v2_state = "ok"
+        total_raw = response.headers.get("X-Total-Count", "")
+        return data, int(total_raw) if total_raw.isdigit() else None
+
+    def _v2_error_text(self, response: httpx.Response) -> str:
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict) and body.get("message"):
+            text = f"{body.get('code', '')} {body['message']}".strip()
+        else:
+            text = _TAG_RE.sub(" ", response.text or "")
+        return self._redact(" ".join(text.split())[:300] or "(no message)")
+
+    async def v2_list(
+        self,
+        path: str,
+        *,
+        filter: str | None = None,
+        include: str | None = None,
+        cap: int = 15000,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Every object of a v2 list endpoint (paged by 3000). ``(items, total)``.
+
+        More than ``cap`` matching objects raises ``PRTGError(kind="too_large")``
+        so the caller falls back to v1's server-side paging.
+        """
+        items: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            params: list[tuple[str, str | int | float | bool | None]] = [
+                ("limit", V2_PAGE),
+                ("offset", offset),
+            ]
+            if filter:
+                params.append(("filter", filter))
+            if include:
+                params.append(("include", include))
+            data, header_total = await self.v2_get(path, params)
+            if not isinstance(data, list):
+                raise self._v2_fail(f"PRTG API v2 {path} did not return a list.", kind="parse")
+            total = header_total if header_total is not None else offset + len(data)
+            if total > cap:
+                raise PRTGError(
+                    f"{total} objects match; more than this server reads from API v2 at once.",
+                    kind="too_large",
+                )
+            items.extend(d for d in data if isinstance(d, dict))
+            offset += len(data)
+            if not data or offset >= total:
+                return items, total
+
     def status(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "url": self.server.base_url,
             "auth": self.auth,
             "requests": self.requests,
             "errors": self.errors,
             "last_error": self.last_error,
         }
+        if self.api != "v1":
+            out["v2"] = {
+                "url": self.server.v2_base_url,
+                "state": self.v2_state,
+                "requests": self.v2_requests,
+                "errors": self.v2_errors,
+                "last_error": self.v2_last_error,
+            }
+        return out
 
     async def aclose(self) -> None:
-        if self._http is not None:
-            await self._http.aclose()
+        for http in (self._http, self._v2_http):
+            if http is not None:
+                await http.aclose()
 
 
 _clients: dict[str, PRTGClient] = {}
@@ -412,9 +574,12 @@ def reset_clients() -> None:
 
 __all__ = [
     "HISTORIC_LIMIT_PER_MINUTE",
+    "V2_PAGE",
+    "V2_RETRY_SECONDS",
     "PRTGClient",
     "PRTGError",
     "ResolveError",
+    "api_mode",
     "auth_mode",
     "cached_clients",
     "get_client",

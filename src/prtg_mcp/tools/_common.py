@@ -79,6 +79,22 @@ def project(
     fields: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Normalise raw PRTG rows and keep the lean default fields (or ``fields`` / all)."""
+    return select(
+        (normalize_row(raw) for raw in rows),
+        default_fields=default_fields,
+        verbose=verbose,
+        fields=fields,
+    )
+
+
+def select(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    default_fields: Iterable[str],
+    verbose: bool = False,
+    fields: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Keep the lean default fields (or ``fields`` / all) of already-normalised rows."""
     keep: set[str] | None
     if fields is not None:
         keep = set(fields) | ALWAYS_KEEP
@@ -86,11 +102,9 @@ def project(
         keep = None
     else:
         keep = set(default_fields) | ALWAYS_KEEP
-    out = []
-    for raw in rows:
-        row = normalize_row(raw)
-        out.append(row if keep is None else {k: v for k, v in row.items() if k in keep})
-    return out
+    return [
+        dict(row) if keep is None else {k: v for k, v in row.items() if k in keep} for row in rows
+    ]
 
 
 def page(items: list[dict[str, Any]], total: int, pagination: Pagination) -> dict[str, Any]:
@@ -196,6 +210,7 @@ __all__ = [
     "page",
     "project",
     "resolve_one",
+    "select",
 ]
 
 
