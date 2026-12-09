@@ -6,7 +6,7 @@ anonymised.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -15,12 +15,15 @@ import respx
 from node804_mcp_toolkit import Mode, ModeGate, TlsConfig, open_sink
 
 from prtg_mcp import v2
+from prtg_mcp.analysis import clock_offset
+from prtg_mcp.client import PRTGClient, get_client
 from prtg_mcp.server import build_server
 
 from .conftest import API_KEY, BASE, sensor_row
 
 V2 = "https://prtg.test:1616/api/v2"
 NOW = datetime(2026, 12, 7, 18, 0, tzinfo=UTC)
+EST = timedelta(hours=-5)
 
 
 def v2_sensor(
@@ -92,6 +95,11 @@ async def _call(name: str, **kwargs: Any) -> Any:
 def v2_env(prtg_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PRTG_API", "auto")
 
+    async def est(self: PRTGClient) -> timedelta:
+        return EST  # the PRTG server's clock; tested on its own below
+
+    monkeypatch.setattr(PRTGClient, "server_offset", est)
+
 
 # --- model -------------------------------------------------------------------
 
@@ -132,6 +140,24 @@ def test_normalize_sensor_matches_v1_shape() -> None:
     assert row["down_seconds"] == 3 * 3600 and row["down_for"] == "3 h"
     assert row["message_untrusted"] == "timeout"
     assert row["uptime_pct"] == 99.0
+    assert row["last_up"] == "2026-12-07T15:00:00Z"  # no offset known: UTC
+
+
+def test_times_in_prtg_server_zone() -> None:
+    row = v2.normalize_object(v2_sensor(9, "Ping"), "sensor", now=NOW, offset=EST)
+    assert row["last_up"] == "2026-12-07T12:00:00-05:00"
+    assert row["last_down"] == "2026-12-07T12:59:00-05:00"
+    assert v2.local_time("not a time", EST) == "not a time"
+    india = timedelta(hours=5, minutes=30)
+    assert v2.format_time(NOW, india) == "2026-12-07T23:30:00+05:30"
+
+
+def test_clock_offset_from_prtg_clock() -> None:
+    utc = datetime(2026, 12, 7, 18, 45, 3)
+    assert clock_offset("12/7/2026 1:45:00 PM", utc) == EST
+    assert clock_offset("07.12.2026 19:45:01", utc) == timedelta(hours=1)
+    assert clock_offset("garbage", utc) is None
+    assert clock_offset(None, utc) is None
 
 
 def test_normalize_group_falls_back_to_probe_and_probe_status() -> None:
@@ -215,8 +241,22 @@ def test_shape_timeseries_window_and_names() -> None:
         end=NOW,
     )
     assert rows == [{"datetime": "2026-12-07T17:00:00Z", "Ping Time": 3.0, "9.1": None}]
+    local = v2.shape_timeseries(table, {}, start=NOW - timedelta(hours=2), end=NOW, offset=EST)
+    assert local[0]["datetime"] == "2026-12-07T11:00:00-05:00"  # 16:00Z
     stats = v2.series_stats(v2.shape_timeseries(table, {}, start=NOW - timedelta(days=1), end=NOW))
     assert stats["9.0"] == {"min": 1.0, "max": 3.0, "avg": 2.0, "samples": 2}
+
+
+def test_timeseries_points_hours_since_start() -> None:
+    table = [
+        ["Time UTC±0", "9.0", "9.1"],
+        ["2026-12-07T15:00:00Z", 1, "x"],
+        ["2026-12-07T16:00:00Z", 2, 4],
+        ["2026-12-07T18:00:00Z", 3, None],
+    ]
+    points = v2.timeseries_points(table, NOW - timedelta(hours=2))
+    assert points == {"9.0": [(0.0, 2.0), (2.0, 3.0)], "9.1": [(0.0, 4.0)]}
+    assert v2.timeseries_points([], NOW) == {}
 
 
 def test_pick_dataset() -> None:
@@ -378,7 +418,8 @@ async def test_get_sensor_v2_ambiguous_name(v2_env: None) -> None:
 @respx.mock
 async def test_history_v2_dataset_and_explicit_average_uses_v1(v2_env: None) -> None:
     now = datetime.now(UTC).replace(microsecond=0)
-    stamp = (now - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+    at = now - timedelta(minutes=30)
+    stamp = at.isoformat().replace("+00:00", "Z")
     respx.get(f"{V2}/sensors/9/data").respond(
         json=[{"channel": {"id": "9.0", "name": "Ping Time"}, "unit": {"display_unit": "msec"}}]
     )
@@ -387,12 +428,86 @@ async def test_history_v2_dataset_and_explicit_average_uses_v1(v2_env: None) -> 
     )
     out = await _call("get_sensor_history", sensor=9, hours=2)
     assert out["api"] == "v2" and out["dataset"] == "live" and ts.called
-    assert out["rows"] == [{"datetime": stamp, "Ping Time": 5.0}]
+    local = at.astimezone(timezone(EST)).isoformat()
+    assert out["rows"] == [{"datetime": local, "Ping Time": 5.0}]
     assert out["stats"]["_units"] == {"Ping Time": "msec"}
+    assert out["end"].endswith("-05:00") and "PRTG server's local time" in out["time_note"]
+
+    # A naive start/end is PRTG server time: 13:00 EST is 18:00 UTC.
+    end_local = (now - timedelta(minutes=10)).astimezone(timezone(EST)).replace(tzinfo=None)
+    out = await _call(
+        "get_sensor_history",
+        sensor=9,
+        start=(end_local - timedelta(hours=1)).isoformat(),
+        end=end_local.isoformat(),
+    )
+    assert out["api"] == "v2" and out["rows"] == [{"datetime": local, "Ping Time": 5.0}]
 
     historic = respx.get(f"{BASE}/api/historicdata.json").respond(json={"histdata": []})
     out = await _call("get_sensor_history", sensor=9, hours=2, average_seconds=60)
     assert out["api"] == "v1" and historic.called and "v2_fallback" not in out
+
+
+@respx.mock
+async def test_sensor_trend_v2_series_with_v1_limits(v2_env: None) -> None:
+    now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    table: list[Any] = [["Time UTC±0", "5.2", "5.3"]]
+    for h in range(96):
+        stamp = (now - timedelta(hours=95 - h)).isoformat().replace("+00:00", "Z")
+        table.append([stamp, 60 + 0.25 * h, 1])  # +6 %/day; 5.3 is a lookup state
+    respx.get(f"{V2}/sensors/5/data").respond(
+        json=[
+            {"channel": {"id": "5.2", "name": "Free Space"}, "unit": {"display_unit": "%"}},
+            {
+                "channel": {"id": "5.3", "name": "Health"},
+                "last_measurement": {"value": 1, "lookup_text": ["OK"]},
+            },
+        ]
+    )
+    ts = respx.get(f"{V2}/experimental/timeseries/5/medium").respond(json=table)
+    historic = respx.get(f"{BASE}/api/historicdata.json").respond(json={"histdata": []})
+    props = {"limitmode": "1", "limitmaxwarning": "90", "limitmaxerror": "95"}
+
+    def prop(request: httpx.Request) -> httpx.Response:
+        value = props.get(request.url.params["name"], "(Property not found)")
+        return httpx.Response(200, text=f"<prtg><result>{value}</result></prtg>")
+
+    respx.get(f"{BASE}/api/getobjectproperty.htm").mock(side_effect=prop)
+    out = await _call("get_sensor_trend", sensor=5, days=14)
+    assert out["api"] == "v2" and out["dataset"] == "medium" and ts.called
+    assert not historic.called  # no v1 historic-data call (5 per minute limit)
+    assert [c["channel"] for c in out["channels"]] == ["Free Space"]  # lookup skipped
+    ch = out["channels"][0]
+    assert ch["unit"] == "%" and ch["direction"] == "rising" and ch["slope_per_day"] == 6.0
+    assert ch["limits"] == {"max_warning": 90.0, "max_error": 95.0}
+    assert abs(ch["projected_crossing"]["hours"] - 25) < 0.5
+    assert out["window"]["end"].endswith("-05:00")
+
+    short = respx.get(f"{V2}/experimental/timeseries/5/short").respond(json=table)
+    out = await _call("get_sensor_trend", sensor=5, days=2, channel="free")
+    assert out["dataset"] == "short" and short.called
+
+
+@respx.mock
+async def test_server_offset_reads_prtg_clock_and_caches(prtg_env: None) -> None:
+    utc = datetime.now(UTC) + timedelta(hours=-5)
+    clock = f"{utc.month}/{utc.day}/{utc.year} {utc.strftime('%I:%M:%S %p').lstrip('0')}"
+    status = respx.get(f"{BASE}/api/getstatus.htm").respond(json={"Clock": clock})
+    client = get_client(None, tls=TlsConfig(verify=False))
+    assert isinstance(client, PRTGClient)
+    assert await client.server_offset() == EST
+    assert await client.server_offset() == EST
+    assert status.call_count == 1  # cached
+    await client.aclose()
+
+
+@respx.mock
+async def test_server_offset_unreadable_keeps_utc(prtg_env: None) -> None:
+    respx.get(f"{BASE}/api/getstatus.htm").respond(status_code=500)
+    client = get_client(None, tls=TlsConfig(verify=False))
+    assert isinstance(client, PRTGClient)
+    assert await client.server_offset() is None
+    await client.aclose()
 
 
 @respx.mock

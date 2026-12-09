@@ -53,12 +53,14 @@ import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 from node804_mcp_toolkit import TlsConfig
 
 from ._redact import redact_exception, redact_secrets
+from .analysis import clock_offset
 from .config.servers import PRTGServer, no_server_message, resolve_server
 
 # Never let httpx/httpcore write request URLs to the log.
@@ -71,6 +73,7 @@ _DEFAULT_TIMEOUT = 30.0
 HISTORIC_LIMIT_PER_MINUTE = 5
 V2_RETRY_SECONDS = 300.0
 V2_PAGE = 3000  # PRTG API v2 maximum page size
+OFFSET_TTL_SECONDS = 6 * 3600.0  # re-read the PRTG clock this often (DST changes)
 
 Params = Sequence[tuple[str, str | int | float | bool | None]]
 
@@ -176,6 +179,8 @@ class PRTGClient:
         self.v2_requests = 0
         self.v2_errors = 0
         self.v2_last_error: str | None = None
+        self._offset: timedelta | None = None
+        self._offset_until = 0.0
 
     # -- plumbing -------------------------------------------------------------
 
@@ -398,6 +403,27 @@ class PRTGClient:
             if match:
                 out["new_object_id"] = int(match.group(1))
         return out
+
+    async def server_offset(self) -> timedelta | None:
+        """PRTG server local time minus UTC, from ``getstatus.htm``'s clock.
+
+        v1 shows times in the PRTG server's zone and v2 in UTC; this offset puts
+        v2 times in the same zone. Cached for 6 hours (5 minutes after a failure).
+        ``None`` when the clock can't be read; callers then keep UTC.
+        """
+        now = time.monotonic()
+        if now < self._offset_until:
+            return self._offset
+        try:
+            data = await self.get_json("getstatus.htm", [("id", 0)])
+        except PRTGError:
+            self._offset, self._offset_until = None, now + V2_RETRY_SECONDS
+            return None
+        utc_now = datetime.now(UTC).replace(tzinfo=None)
+        self._offset = clock_offset(data.get("Clock"), utc_now)
+        ttl = OFFSET_TTL_SECONDS if self._offset is not None else V2_RETRY_SECONDS
+        self._offset_until = now + ttl
+        return self._offset
 
     # -- API v2 ---------------------------------------------------------------
 

@@ -74,7 +74,8 @@ async def v2_objects(
         V2_PATHS[kind], filter=" and ".join(parts) or None, include=V2_INCLUDE[kind]
     )
     now = datetime.now(UTC)
-    rows = [normalize_object(o, kind, now=now) for o in items]
+    offset = await client.server_offset()
+    rows = [normalize_object(o, kind, now=now, offset=offset) for o in items]
     if codes and server_status:
         # The server filtered; drop only rows whose known status disagrees.
         rows = [r for r in rows if r.get("status_code") is None or r["status_code"] in codes]
@@ -166,7 +167,11 @@ async def resolve_one_v2(
 
 
 async def sensor_channels_v2(client: PRTGClient, sensor_id: int) -> list[dict[str, Any]]:
-    """A sensor's channels with current values (``/sensors/{id}/data``)."""
+    """A sensor's channels with current values (``/sensors/{id}/data``).
+
+    ``lookup`` marks channels whose value is a lookup state ("Failed"), not a
+    measurement.
+    """
     data, _ = await client.v2_get(f"/sensors/{sensor_id}/data", [("limit", 3000)])
     out: list[dict[str, Any]] = []
     for entry in data if isinstance(data, list) else []:
@@ -176,11 +181,14 @@ async def sensor_channels_v2(client: PRTGClient, sensor_id: int) -> list[dict[st
         assert isinstance(channel, dict)
         raw_id = str(channel.get("id", ""))
         suffix = raw_id.rsplit(".", 1)[-1]
+        last = entry.get("last_measurement")
+        lookup = isinstance(last, dict) and bool(last.get("lookup_text"))
         item: dict[str, Any] = {
             "id": int(suffix) if suffix.lstrip("-").isdigit() else raw_id,
             "name": channel.get("name"),
             "last_value": channel_value(entry),
             "unit": channel_unit(entry),
+            "lookup": lookup or None,
         }
         out.append({k: v for k, v in item.items() if v not in (None, "")})
     return out

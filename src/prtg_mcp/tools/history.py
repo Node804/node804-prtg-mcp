@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Annotated, Any, Final, Literal
 
 from node804_mcp_toolkit import FieldsList, Mode, Pagination, Pattern, VerboseFlag
@@ -11,7 +11,7 @@ from pydantic import Field
 
 from ..client import PRTGClient
 from ..prtg import MESSAGE_COLUMNS, MESSAGE_DEFAULT, sub_filter
-from ..v2 import pick_dataset, series_stats, shape_timeseries
+from ..v2 import format_time, pick_dataset, series_stats, shape_timeseries
 from ._common import (
     ObjectRef,
     ServerParam,
@@ -38,9 +38,27 @@ TIME_NOTE: Final = (
     "Times are interpreted and returned in the PRTG server's local time zone "
     "(naive timestamps; this MCP host's clock sets defaults)."
 )
-TIME_NOTE_V2: Final = (
-    "Rows are UTC (API v2). start/end given without a zone were read as this MCP host's local time."
-)
+
+
+def time_note_v2(offset: timedelta | None) -> str:
+    """How to read times on a v2 result, given the PRTG clock offset (or None)."""
+    if offset is None:
+        return (
+            "Times are UTC (API v2; the PRTG server's clock could not be read). start/end "
+            "given without a zone were read as this MCP host's local time."
+        )
+    return (
+        "Times are the PRTG server's local time, as on v1, with the UTC offset written on "
+        "each time (API v2 data converted with the server's current offset). start/end "
+        "given without a zone were read as PRTG server time."
+    )
+
+
+def as_utc(stamp: datetime, offset: timedelta | None) -> datetime:
+    """A naive input time read as PRTG server time (this host's time if unknown), in UTC."""
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone(offset)) if offset is not None else stamp.astimezone()
+    return stamp.astimezone(UTC)
 
 
 def parse_time(value: str) -> datetime:
@@ -154,7 +172,8 @@ def register_history_tools(ctx: ToolContext) -> None:
 
         With API v2 available and average_seconds left unset, data comes from
         v2's predefined datasets (last 4 h / 2 days / 60 days / 365 days, the
-        smallest that reaches back to start), in UTC, with no rate limit.
+        smallest that reaches back to start), with no rate limit. Times are in
+        the PRTG server's zone either way.
         Otherwise v1: raw data (average_seconds=0) covers at most 40 days per
         request, and historic-data calls are capped at 5 per minute — ask for
         summary_only or a wider average before looping over many sensors.
@@ -195,8 +214,13 @@ def register_history_tools(ctx: ToolContext) -> None:
             async def v2() -> dict[str, Any] | None:
                 if average_seconds is not None:
                     return None  # v2 has fixed resolutions; an explicit average needs v1
-                start_utc, end_utc = start_dt.astimezone(UTC), end_dt.astimezone(UTC)
-                dataset = pick_dataset(start_utc, datetime.now(UTC))
+                offset = await client.server_offset()
+                now_utc = datetime.now(UTC).replace(microsecond=0)
+                end_utc = as_utc(end_dt, offset) if end else now_utc
+                start_utc = as_utc(start_dt, offset) if start else end_utc - timedelta(hours=hours)
+                if start_utc >= end_utc:
+                    return None
+                dataset = pick_dataset(start_utc, now_utc)
                 if dataset is None:
                     return None
                 sensor_id = as_object_id(sensor)
@@ -210,7 +234,11 @@ def register_history_tools(ctx: ToolContext) -> None:
                 names = {f"{sensor_id}.{c['id']}": str(c.get("name", c["id"])) for c in channels}
                 data, _ = await client.v2_get(f"/experimental/timeseries/{sensor_id}/{dataset}")
                 rows = shape_timeseries(
-                    data if isinstance(data, list) else [], names, start=start_utc, end=end_utc
+                    data if isinstance(data, list) else [],
+                    names,
+                    start=start_utc,
+                    end=end_utc,
+                    offset=offset,
                 )
                 stats = series_stats(rows)
                 units = {str(c.get("name")): c["unit"] for c in channels if c.get("unit")}
@@ -218,12 +246,12 @@ def register_history_tools(ctx: ToolContext) -> None:
                     stats["_units"] = units
                 out: dict[str, Any] = {
                     "sensor_id": sensor_id,
-                    "start": start_utc.isoformat().replace("+00:00", "Z"),
-                    "end": end_utc.isoformat().replace("+00:00", "Z"),
+                    "start": format_time(start_utc, offset),
+                    "end": format_time(end_utc, offset),
                     "dataset": dataset,
                     "source_rows": len(rows),
                     "stats": stats,
-                    "time_note": TIME_NOTE_V2,
+                    "time_note": time_note_v2(offset),
                 }
                 return _finish(out, rows, name)
 

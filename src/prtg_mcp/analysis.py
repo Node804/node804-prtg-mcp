@@ -97,6 +97,20 @@ def parse_log_time(row: Mapping[str, Any], offset: timedelta | None = None) -> d
     return raw + offset if offset is not None else raw
 
 
+def clock_offset(clock: Any, now_utc: datetime) -> timedelta | None:
+    """Server-local minus UTC from ``getstatus.htm``'s ``Clock`` text.
+
+    ``now_utc`` is naive UTC taken when the reply arrived. Rounded to whole
+    quarter hours, so a few seconds of request time or clock skew don't matter.
+    """
+    shown = _parse_display({"datetime": clock})
+    if shown is None:
+        return None
+    step = _OFFSET_STEP_SECONDS
+    offset = timedelta(seconds=round((shown - now_utc).total_seconds() / step) * step)
+    return offset if abs(offset) <= timedelta(hours=14) else None
+
+
 def batch_clock_offset(rows: Iterable[Mapping[str, Any]]) -> timedelta | None:
     for row in rows:
         found = row_clock_offset(row)
@@ -382,6 +396,7 @@ __all__ = [
     "batch_clock_offset",
     "build_episodes",
     "classify",
+    "clock_offset",
     "events_from_rows",
     "linear_fit",
     "ole_to_datetime",

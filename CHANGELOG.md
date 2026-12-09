@@ -12,8 +12,17 @@ tool names and shapes changed.
   - `get_sensor` and `get_device`.
   - The sensor, probe and paused checks in `get_health_summary`.
   - `get_sensor_history`, when no averaging interval is given.
+  - The series behind `get_sensor_trend`. Its limits still come from v1,
+    because v2 doesn't expose channel limits.
 
-  v1 still serves the message log, triggers, limits, PRTG status, trend and writes.
+  v1 still serves the message log, triggers, limits, PRTG status and writes.
+- v2 times are shown in the PRTG server's zone with the offset written out
+  (`…-05:00`), matching v1's local times. The offset is read from PRTG's clock
+  and cached for 6 hours. If the clock can't be read, v2 times stay UTC (`…Z`).
+  Times given to `get_sensor_history` without a zone are PRTG server time on
+  both APIs.
+- `get_sensor_trend` reports `limits_error` for a channel whose limits couldn't
+  be read, instead of failing the whole call.
 - `PRTG_API` (`auto` / `v1` / `v2`); `v2_port` per server, or `PRTG_V2_PORT`
   (default 1616).
 - Every v2-capable result carries `api`. `v2_fallback` gives the reason when v2
@@ -33,6 +42,12 @@ tool names and shapes changed.
   - v2 lists answer in about 0.01–0.3 s; v1 takes about 2 s.
 
 ### Development checks
+- `publish.yml` publishes to PyPI on a `v*` tag through trusted publishing,
+  as in the other node804 servers. It refuses a tag that doesn't match
+  `__version__`.
+- `AGENTS.md` holds the contributor and agent rules; `CLAUDE.md` points to it.
+  `docs/current-behavior.md` describes current behaviour, with tests and known
+  gaps.
 - `python scripts/check.py`: one report-only command for ruff lint, ruff
   format check, strict mypy and pytest; non-zero on any failure (including no
   tests collected). CI runs it on Python 3.13 and 3.14 with read-only

@@ -1,5 +1,10 @@
 # node804-prtg
 
+[![CI](https://github.com/Node804/node804-prtg-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Node804/node804-prtg-mcp/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/node804-prtg)](https://pypi.org/project/node804-prtg/)
+[![Python](https://img.shields.io/pypi/pyversions/node804-prtg)](https://pypi.org/project/node804-prtg/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Token-efficient, read-first MCP server for **Paessler PRTG Network Monitor**.
 Part of the node804 suite (panos, hpe-msa, vcenter, switch, vbr): same
 toolkit, same parameter conventions, same "an error is never an empty list"
@@ -61,12 +66,47 @@ are intentionally **not** included.
 
 ## Install
 
+Requires Python 3.13 or newer.
+
+**Option A: uv (recommended).** There is no install step. `uvx` fetches the
+package from PyPI on first run and caches it. Pin the version, so upgrades
+happen only when you choose:
+
 ```powershell
-uv pip install -e ..\mcp-toolkit-py -e ".[dev]"
+uvx node804-prtg==2.0.0
 ```
 
-On OneDrive-synced folders set `UV_LINK_MODE=copy` first (OneDrive refuses uv's
-hardlinks).
+**Option B: pip.**
+
+```powershell
+pip install node804-prtg
+```
+
+**Option C: from source (development).**
+
+```powershell
+git clone https://github.com/Node804/node804-prtg-mcp.git
+cd node804-prtg-mcp
+uv pip install -e ".[dev]"
+```
+
+To develop against a local checkout of the toolkit, use
+`uv pip install -e ..\mcp-toolkit-py -e ".[dev]"`. On OneDrive-synced folders,
+set `UV_LINK_MODE=copy` first, because OneDrive refuses uv's hardlinks.
+
+Each option provides the `node804-prtg` command and the `prtg_mcp` module
+(`python -m prtg_mcp`). The package pulls in
+[`node804-mcp-toolkit`](https://pypi.org/project/node804-mcp-toolkit/)
+automatically, and bundles the prtg-engineer skill.
+
+On Windows, a pip or venv install puts the command at
+`.venv\Scripts\node804-prtg.exe`; on Linux and macOS, at
+`.venv/bin/node804-prtg`. When you configure an MCP host, use that absolute
+path or run it through `uvx`:
+
+```powershell
+claude mcp add prtg -- uvx node804-prtg==2.0.0
+```
 
 ## Configure
 
@@ -89,6 +129,9 @@ claude mcp add prtg -e PRTG_HOST=prtg.example.local -e PRTG_API_KEY=<key> -- nod
 keyring set prtg-mcp main
 ```
 
+`keyring` comes with a pip install. With `uvx`, run it as
+`uvx keyring set prtg-mcp main`.
+
 `keyring set prtg-mcp __default__` stores one key shared by every server
 entry. `host` may be `http://…` for a PRTG core without HTTPS (not
 recommended), and `port` is optional. `v2_port` (default 1616) is where PRTG
@@ -103,17 +146,25 @@ header. With `PRTG_API=auto` (default) the server tries v2 first for:
 |---|---|
 | `list_sensors`, `list_devices`, `list_groups`, `list_probes`, `get_alerts` | `query_logs`, flapping / recurring analysis |
 | `get_sensor`, `get_device` | Notification triggers and audits, channel limits |
-| `get_health_summary` (sensors, probes, paused counts) | `get_sensor_trend` (limits are in display units) |
+| `get_health_summary` (sensors, probes, paused counts) | Channel limits in `get_sensor_trend` (v2 has none) |
 | `get_sensor_history` when `average_seconds` is unset | `get_sensor_history` with `average_seconds`; PRTG's own status |
+| `get_sensor_trend` (the series) | |
 | `check_connectivity` reports `api_v2` | pause, resume, acknowledge |
 
 v2 filters can't match substrings, so the server fetches a list from v2
 (status filtered by PRTG) and applies the name, group, device, probe, type
-and tag filters itself. The results match v1's `@sub` filters. v2 rows give
-times in UTC ISO format; v1 rows give the PRTG server's local time.
-`get_sensor_history` on v2 reads the smallest predefined dataset that reaches
-back far enough: 4 hours, 2 days, 60 days or 365 days. It has no
-5-per-minute limit.
+and tag filters itself. The results match v1's `@sub` filters.
+
+v2 sends times in UTC; v1 shows the PRTG server's local time. So the two read
+the same, v2 times are converted to the PRTG server's zone and written with
+the offset (`2026-12-07T09:45:09-05:00`). The offset comes from PRTG's own
+clock (`getstatus.htm`), read once and cached for 6 hours. If it can't be
+read, v2 times stay UTC (`…Z`) and `time_note` says so. Times given to
+`get_sensor_history` without a zone are PRTG server time on both APIs.
+
+`get_sensor_history` and `get_sensor_trend` on v2 read the smallest
+predefined dataset that reaches back far enough: 4 hours, 2 days, 60 days or
+365 days. Neither uses v1's 5-per-minute historic-data allowance.
 
 If v2 can't be reached, rejects the key or returns 5xx, the server uses v1
 and skips v2 for 5 minutes. A v2 error caused by the request (HTTP 400) falls
@@ -142,7 +193,10 @@ back for that call only.
   `find_sensors_without_limits` makes one request per sensor plus one per
   channel. PRTG v1 has no bulk query for either, so scope them with `scope`
   (a group or device) and `sensor_type`.
-- `get_sensor_trend` uses one of PRTG's five historic-data calls per minute.
+- `get_sensor_trend` uses one of PRTG's five historic-data calls per minute
+  when it runs on v1. On v2 it has no such limit, but it still reads each
+  channel's limits from v1 (one request per channel, plus four more when
+  limits are on).
 
 ## Develop
 

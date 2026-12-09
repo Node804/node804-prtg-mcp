@@ -18,7 +18,9 @@ Facts this module relies on (checked against PRTG 26.4, application server 0.381
 * Filters support ``=``/``!=`` on ``id``, ``name``, ``parentid``, ``status``,
   ``contains`` on ``basic.tags``, and ``and`` / ``or`` / ``not``. There is no
   substring match on names, so substring filters run here, client-side.
-* Times are RFC 3339 UTC (``2026-12-07T18:30:09Z``).
+* Times are RFC 3339 UTC (``2026-12-07T18:30:09Z``). v1 shows the PRTG
+  server's local time, so v2 times are converted to that zone (with the
+  offset written out, ``2026-12-07T13:30:09-05:00``) when the offset is known.
 * ``include=path`` adds the probe/group/device chain; ``sensor_status_summary``
   adds per-status sensor counts (devices, groups, probes).
 """
@@ -28,7 +30,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Final
 
 from .prtg import STATUS_NAMES, clean_text
@@ -132,6 +134,19 @@ def parse_time(value: Any) -> datetime | None:
     return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
 
 
+def format_time(stamp: datetime, offset: timedelta | None) -> str:
+    """ISO 8601 in the PRTG server's zone (``…-05:00``), or UTC (``…Z``) if unknown."""
+    if offset is None:
+        return stamp.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return stamp.astimezone(timezone(offset)).isoformat()
+
+
+def local_time(value: Any, offset: timedelta | None) -> Any:
+    """A v2 time string re-expressed by :func:`format_time`; other values unchanged."""
+    stamp = parse_time(value)
+    return format_time(stamp, offset) if stamp is not None else value
+
+
 def human_duration(seconds: int) -> str:
     """``3 d 4 h`` / ``2 h 5 m`` / ``45 s`` — two units, like PRTG's own display."""
     seconds = max(0, int(seconds))
@@ -184,11 +199,13 @@ def normalize_object(
     kind: str,
     *,
     now: datetime | None = None,
+    offset: timedelta | None = None,
 ) -> dict[str, Any]:
     """A v2 sensor/device/group/probe as the normalised row the v1 path returns.
 
     ``kind`` is ``sensor``, ``device``, ``group`` or ``probe``. Free text from
-    devices or users (``message``) is marked ``*_untrusted``.
+    devices or users (``message``) is marked ``*_untrusted``. Times are given
+    in the PRTG server's zone when ``offset`` (local minus UTC) is known.
     """
     basic = obj.get("basic") if isinstance(obj.get("basic"), Mapping) else {}
     assert isinstance(basic, Mapping)
@@ -239,9 +256,9 @@ def normalize_object(
         out["message_untrusted"] = message
 
     if kind == "sensor":
-        out["last_up"] = obj.get("lastup")
-        out["last_down"] = obj.get("lastdown")
-        out["status_since"] = obj.get("status_since")
+        out["last_up"] = local_time(obj.get("lastup"), offset)
+        out["last_down"] = local_time(obj.get("lastdown"), offset)
+        out["status_since"] = local_time(obj.get("status_since"), offset)
         # v1's "down since" counts from the last time the sensor was up;
         # status_since resets on a core restart, so it is only the fallback.
         since = parse_time(obj.get("lastup")) or parse_time(obj.get("status_since"))
@@ -329,12 +346,13 @@ def shape_timeseries(
     *,
     start: datetime,
     end: datetime,
+    offset: timedelta | None = None,
 ) -> list[dict[str, Any]]:
     """v2 time series ``[[header…], [time, v1, v2…]…]`` -> rows in ``[start, end]``.
 
     The header row names the columns by channel id (``"9412.6"``); ``names``
-    maps those ids to channel names. Rows carry ``datetime`` (UTC, ISO) and one
-    key per channel.
+    maps those ids to channel names. Rows carry ``datetime`` (ISO, see
+    :func:`format_time`) and one key per channel.
     """
     if not table or not isinstance(table[0], list):
         return []
@@ -347,12 +365,32 @@ def shape_timeseries(
         stamp = parse_time(raw[0])
         if stamp is None or stamp < start or stamp > end:
             continue
-        row: dict[str, Any] = {"datetime": stamp.isoformat().replace("+00:00", "Z")}
+        row: dict[str, Any] = {"datetime": format_time(stamp, offset)}
         for key, value in zip(keys[1:], raw[1:], strict=False):
             number = _num(value)
             row[key] = round(number, 4) if number is not None else value
         rows.append(row)
     return rows
+
+
+def timeseries_points(table: list[Any], start: datetime) -> dict[str, list[tuple[float, float]]]:
+    """v2 time series -> ``{channel id: [(hours since start, value)…]}``, numbers only."""
+    if not table or not isinstance(table[0], list):
+        return {}
+    header = [str(h) for h in table[0]][1:]
+    points: dict[str, list[tuple[float, float]]] = {}
+    for raw in table[1:]:
+        if not isinstance(raw, list) or not raw:
+            continue
+        stamp = parse_time(raw[0])
+        if stamp is None or stamp < start:
+            continue
+        x = (stamp - start).total_seconds() / 3600
+        for key, value in zip(header, raw[1:], strict=False):
+            number = _num(value)
+            if number is not None:
+                points.setdefault(key, []).append((x, number))
+    return points
 
 
 def series_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -395,8 +433,10 @@ __all__ = [
     "STATUS_TOKENS",
     "channel_unit",
     "channel_value",
+    "format_time",
     "human_duration",
     "id_filter",
+    "local_time",
     "matches",
     "normalize_object",
     "parse_time",
@@ -406,4 +446,5 @@ __all__ = [
     "shape_timeseries",
     "status_code",
     "status_filter",
+    "timeseries_points",
 ]

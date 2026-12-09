@@ -15,7 +15,7 @@
 | `query_logs` | Message log for an object (children included) or the server: `since` or `start`/`end` |
 | `find_flapping_sensors` | Short Down/Warning blips that recovered (`short_minutes` ≈ your trigger delay), from the message log |
 | `find_recurring_alarms` | Repeat problems over days: episodes, distinct days, `typical_hours`, `open_now`; `worsening` = trending problems |
-| `get_sensor_trend` | Per-channel slope/day, r², limits, `projected_crossing` (uses a historic-data call) |
+| `get_sensor_trend` | Per-channel slope/day, r², limits, `projected_crossing` (v2 dataset, or one v1 historic-data call) |
 | `list_notification_templates` | Templates and whether each is active (paused templates notify nobody) |
 | `get_notification_triggers` | Own + inherited triggers; `down.notifies_on_down`, `min_delay_seconds` |
 | `find_unnotified_sensors` | Audit: Down notifies nobody / only after `slow_delay_minutes` (1 request per sensor) |
