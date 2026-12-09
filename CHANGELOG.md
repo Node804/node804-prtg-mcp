@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 — unreleased
+## 2.0.0 — 2026-12-09
 
 Rebuilt on the node804 suite layout (hpe-msa / vcenter pattern). Breaking:
 package renamed `prtg-mcp` → `node804-prtg`, console script `node804-prtg`,
