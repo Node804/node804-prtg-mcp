@@ -1,0 +1,18 @@
+# Pre-commit hooks for local development.
+#
+#   pip install -e ".[dev]"   # installs pre-commit + ruff
+#   pre-commit install        # activates the git hook
+#
+# The ruff rev MUST match the pinned ruff in pyproject.toml [dev] so local,
+# pre-commit, and CI all format identically. Bump both together.
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.15.13
+    hooks:
+      # Lint (mirrors `ruff check .` in scripts/check.py); --fix corrects
+      # fixable issues in place before the commit.
+      - id: ruff
+        args: [--fix]
+      # Format (mirrors `ruff format --check .`). A reformatted file blocks the
+      # commit so the change gets re-staged and reviewed.
+      - id: ruff-format

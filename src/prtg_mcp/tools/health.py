@@ -28,7 +28,9 @@ from ..prtg import (
     status_filters,
     sub_filter,
 )
-from ._common import ServerParam, ToolContext, call, page, project
+from ..v2 import PAUSED_SUMMARY_KEYS, matches
+from ._common import ServerParam, ToolContext, call, page, project, select
+from ._v2 import attach_last_values, prefer_v2, v2_objects
 from .status import system_status
 
 PROBLEM_FETCH_CAP: Final = 2000
@@ -73,11 +75,9 @@ def _sort_key(row: dict[str, Any]) -> tuple[int, int]:
     return rank, -int(row.get("down_seconds", 0) or 0)
 
 
-async def _check_sensors(client: PRTGClient, max_problems: int) -> dict[str, Any]:
-    rows, total = await client.table(
-        "sensors", SENSOR_COLUMNS, filters=status_filters(PROBLEM_STATUSES), count=PROBLEM_FETCH_CAP
-    )
-    normalized = [normalize_row(r) for r in rows]
+def _summarize_problems(
+    normalized: list[dict[str, Any]], total: int, max_problems: int
+) -> dict[str, Any]:
     counts = {
         name: sum(1 for r in normalized if r.get("status_code") in codes)
         for name, codes in _CATEGORIES.items()
@@ -87,9 +87,9 @@ async def _check_sensors(client: PRTGClient, max_problems: int) -> dict[str, Any
         "counts": counts,
         "problems": [_problem_item(r) for r in normalized[:max_problems]],
     }
-    if total > len(rows):
+    if total > len(normalized):
         out["truncated_note"] = (
-            f"{total} problem sensors exist; counts cover the first {len(rows)}. "
+            f"{total} problem sensors exist; counts cover the first {len(normalized)}. "
             "Use get_alerts with pagination for the rest."
         )
     if len(normalized) > max_problems:
@@ -97,19 +97,72 @@ async def _check_sensors(client: PRTGClient, max_problems: int) -> dict[str, Any
     return out
 
 
+async def _check_sensors(client: PRTGClient, max_problems: int) -> dict[str, Any]:
+    async def v2() -> dict[str, Any]:
+        rows, total = await v2_objects(client, "sensor", codes=PROBLEM_STATUSES)
+        rows.sort(key=_sort_key)
+        await attach_last_values(client, rows[:max_problems])
+        return _summarize_problems(rows, total, max_problems)
+
+    async def v1() -> dict[str, Any]:
+        rows, total = await client.table(
+            "sensors",
+            SENSOR_COLUMNS,
+            filters=status_filters(PROBLEM_STATUSES),
+            count=PROBLEM_FETCH_CAP,
+        )
+        return _summarize_problems([normalize_row(r) for r in rows], total, max_problems)
+
+    return await prefer_v2(client, v2, v1)
+
+
 async def _check_paused(client: PRTGClient) -> dict[str, Any]:
-    _, total = await client.table("sensors", "objid", filters=status_filters(PAUSED), count=1)
-    return {"paused_sensors": total}
+    async def v2() -> dict[str, Any] | None:
+        data, _ = await client.v2_get("/sensor-status-summary")
+        if not isinstance(data, dict):
+            return None
+        breakdown = {k: data[k] for k in PAUSED_SUMMARY_KEYS if isinstance(data.get(k), int)}
+        totals = {
+            k: v
+            for k, v in data.items()
+            if isinstance(v, int) and k not in PAUSED_SUMMARY_KEYS and v
+        }
+        return {
+            "paused_sensors": sum(breakdown.values()),
+            "paused_breakdown": {k: v for k, v in breakdown.items() if v},
+            "sensor_totals": totals,
+        }
+
+    async def v1() -> dict[str, Any]:
+        _, total = await client.table("sensors", "objid", filters=status_filters(PAUSED), count=1)
+        return {"paused_sensors": total}
+
+    return await prefer_v2(client, v2, v1)
 
 
 async def _check_probes(client: PRTGClient) -> dict[str, Any]:
-    rows, total = await client.table(
-        "probenode", PROBE_COLUMNS, filters=list(PROBE_FILTERS), count=500
-    )
+    async def v2() -> dict[str, Any]:
+        rows, total = await v2_objects(client, "probe")
+        # v2 reports connectivity separately; the sensor rollup is not a probe fault.
+        return _probe_problems(rows, total, connectivity_only=True)
+
+    async def v1() -> dict[str, Any]:
+        rows, total = await client.table(
+            "probenode", PROBE_COLUMNS, filters=list(PROBE_FILTERS), count=500
+        )
+        return _probe_problems([normalize_row(r) for r in rows], total)
+
+    return await prefer_v2(client, v2, v1)
+
+
+def _probe_problems(
+    rows: list[dict[str, Any]], total: int, *, connectivity_only: bool = False
+) -> dict[str, Any]:
     problems = []
-    for row in (normalize_row(r) for r in rows):
+    for row in rows:
         condition = str(row.get("condition", "")).lower()
-        if row.get("status_code") not in (3, None) or "disconnect" in condition:
+        bad_status = not connectivity_only and row.get("status_code") not in (3, None)
+        if bad_status or "disconnect" in condition:
             problems.append(
                 {
                     "severity": "critical",
@@ -158,6 +211,7 @@ def register_health_tools(ctx: ToolContext) -> None:
             out: dict[str, Any] = {"server": client.server.name}
             failed: list[dict[str, Any]] = []
             ran: list[str] = []
+            apis: dict[str, str] = {}
             for name, result in zip(checks, results, strict=True):
                 if isinstance(result, PRTGError):
                     if name == "sensors" and result.kind in ("auth", "transport", "timeout"):
@@ -167,6 +221,9 @@ def register_health_tools(ctx: ToolContext) -> None:
                     failed.append({"check": name, "error": result.__class__.__name__})
                 else:
                     ran.append(name)
+                    apis[name] = result.pop("api", "v1")
+                    if "v2_fallback" in result:
+                        apis[f"{name}_v2_fallback"] = result.pop("v2_fallback")
                     if name == "system":
                         out["prtg"] = result
                     else:
@@ -178,6 +235,7 @@ def register_health_tools(ctx: ToolContext) -> None:
                 "incomplete" if failed else "problems_found" if has_problems else "healthy"
             )
             out["checks_run"] = ran
+            out["api"] = apis
             if failed:
                 out["checks_failed"] = failed
             return out
@@ -214,22 +272,35 @@ def register_health_tools(ctx: ToolContext) -> None:
             return {"error": str(err), "error_kind": "invalid_argument"}
 
         async def run(client: PRTGClient) -> dict[str, Any]:
-            filters = status_filters(codes)
-            if group:
-                filters.append(sub_filter("group", group))
-            if device:
-                filters.append(sub_filter("device", device))
-            if pattern:
-                filters.append(sub_filter("name", pattern))
-            rows, total = await client.table(
-                "sensors",
-                SENSOR_COLUMNS,
-                filters=filters,
-                count=pagination.limit,
-                start=pagination.offset,
-            )
-            items = project(rows, default_fields=SENSOR_DEFAULT, verbose=verbose, fields=fields)
-            return {"status_codes": codes, **page(items, total, pagination)}
+            async def v2() -> dict[str, Any]:
+                rows, _ = await v2_objects(client, "sensor", codes=codes)
+                rows = [r for r in rows if matches(r, group=group, device=device, name=pattern)]
+                window = rows[pagination.offset : pagination.offset + pagination.limit]
+                await attach_last_values(client, window)
+                items = select(
+                    window, default_fields=SENSOR_DEFAULT, verbose=verbose, fields=fields
+                )
+                return {"status_codes": codes, **page(items, len(rows), pagination)}
+
+            async def v1() -> dict[str, Any]:
+                filters = status_filters(codes)
+                if group:
+                    filters.append(sub_filter("group", group))
+                if device:
+                    filters.append(sub_filter("device", device))
+                if pattern:
+                    filters.append(sub_filter("name", pattern))
+                rows, total = await client.table(
+                    "sensors",
+                    SENSOR_COLUMNS,
+                    filters=filters,
+                    count=pagination.limit,
+                    start=pagination.offset,
+                )
+                items = project(rows, default_fields=SENSOR_DEFAULT, verbose=verbose, fields=fields)
+                return {"status_codes": codes, **page(items, total, pagination)}
+
+            return await prefer_v2(client, v2, v1)
 
         return await call(ctx, server, run)
 

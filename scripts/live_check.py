@@ -62,12 +62,18 @@ async def format_probes(client: PRTGClient) -> dict[str, Any]:
 
     async def getstatus() -> dict[str, Any]:
         data = await client.get_json("getstatus.htm", [("id", 0)])
-        return {"keys": sorted(data), "Version": data.get("Version"), "ReadOnlyUser": data.get("ReadOnlyUser")}
+        return {
+            "keys": sorted(data),
+            "Version": data.get("Version"),
+            "ReadOnlyUser": data.get("ReadOnlyUser"),
+        }
 
     async def messages() -> dict[str, Any]:
         rows, total = await client.table(
-            "messages", "objid,datetime,parent,type,name,status,message",
-            filters=[("filter_drel", "7days")], count=500,
+            "messages",
+            "objid,datetime,parent,type,name,status,message",
+            filters=[("filter_drel", "7days")],
+            count=500,
         )
         statuses: dict[str, int] = {}
         types: dict[str, int] = {}
@@ -91,7 +97,8 @@ async def format_probes(client: PRTGClient) -> dict[str, Any]:
         start = end - timedelta(hours=2)
         fmt = "%Y-%m-%d-%H-%M-%S"
         rows, total = await client.table(
-            "messages", "objid,datetime,status",
+            "messages",
+            "objid,datetime,status",
             filters=[("filter_dstart", start.strftime(fmt)), ("filter_dend", end.strftime(fmt))],
             count=5,
         )
@@ -109,7 +116,10 @@ async def format_probes(client: PRTGClient) -> dict[str, Any]:
 
     async def probes() -> dict[str, Any]:
         rows, total = await client.table(
-            "probenode", "objid,name,status,condition,active", filters=[("filter_basetype", "probe")], count=10
+            "probenode",
+            "objid,name,status,condition,active",
+            filters=[("filter_basetype", "probe")],
+            count=10,
         )
         return {"total": total, "sample": short(rows[:3], 600)}
 
@@ -126,11 +136,15 @@ async def format_probes(client: PRTGClient) -> dict[str, Any]:
         }
 
     async def channel_limit() -> dict[str, Any]:
-        rows, _ = await client.table("sensors", "objid,name,type", filters=[("filter_type", "@sub(ping)")], count=1)
+        rows, _ = await client.table(
+            "sensors", "objid,name,type", filters=[("filter_type", "@sub(ping)")], count=1
+        )
         if not rows:
             rows, _ = await client.table("sensors", "objid,name,type", count=1)
         sensor = rows[0]
-        channels, _ = await client.table("channels", "objid,name,lastvalue", object_id=sensor["objid"], count=20)
+        channels, _ = await client.table(
+            "channels", "objid,name,lastvalue", object_id=sensor["objid"], count=20
+        )
         real = [c for c in channels if isinstance(c.get("objid"), int) and c["objid"] >= 0]
         result: dict[str, Any] = {
             "sensor": {"id": sensor["objid"], "type": sensor.get("type")},
@@ -143,15 +157,22 @@ async def format_probes(client: PRTGClient) -> dict[str, Any]:
         return result
 
     async def historic() -> dict[str, Any]:
-        rows, _ = await client.table("sensors", "objid", filters=[("filter_type", "@sub(ping)")], count=1)
+        rows, _ = await client.table(
+            "sensors", "objid", filters=[("filter_type", "@sub(ping)")], count=1
+        )
         if not rows:
             return {"skipped": "no ping sensor"}
         end = datetime.now()
         start = end - timedelta(hours=3)
         fmt = "%Y-%m-%d-%H-%M-%S"
         data = await client.historic(
-            [("id", rows[0]["objid"]), ("avg", 300), ("sdate", start.strftime(fmt)),
-             ("edate", end.strftime(fmt)), ("usecaption", 1)]
+            [
+                ("id", rows[0]["objid"]),
+                ("avg", 300),
+                ("sdate", start.strftime(fmt)),
+                ("edate", end.strftime(fmt)),
+                ("usecaption", 1),
+            ]
         )
         hist = data.get("histdata") or []
         return {"rows": len(hist), "first": short(hist[:1], 600)}
@@ -217,9 +238,15 @@ async def run_tools(server_name: str | None) -> dict[str, Any]:
         started = time.monotonic()
         try:
             _c, structured = await app.call_tool(name, args)
-            result = structured.get("result", structured) if isinstance(structured, dict) else structured
+            result = (
+                structured.get("result", structured) if isinstance(structured, dict) else structured
+            )
             ok = not (isinstance(result, dict) and "error" in result)
-            results[name] = {"ok": ok, "ms": round((time.monotonic() - started) * 1000), "shape": shape(result)}
+            results[name] = {
+                "ok": ok,
+                "ms": round((time.monotonic() - started) * 1000),
+                "shape": shape(result),
+            }
             if name == "list_sensors" and ok and result.get("items"):
                 first_sensor = result["items"][0]["id"]
             if name == "list_devices" and ok and result.get("items"):
@@ -247,9 +274,16 @@ async def run_tools(server_name: str | None) -> dict[str, Any]:
         started = time.monotonic()
         try:
             _c, structured = await app.call_tool(name, args)
-            result = structured.get("result", structured) if isinstance(structured, dict) else structured
+            result = (
+                structured.get("result", structured) if isinstance(structured, dict) else structured
+            )
             ok = not (isinstance(result, dict) and "error" in result)
-            results[name] = {"ok": ok, "ms": round((time.monotonic() - started) * 1000), "args": args, "shape": shape(result)}
+            results[name] = {
+                "ok": ok,
+                "ms": round((time.monotonic() - started) * 1000),
+                "args": args,
+                "shape": shape(result),
+            }
         except Exception as err:
             results[name] = {"ok": False, "exception": f"{err.__class__.__name__}: {err}"}
     return results

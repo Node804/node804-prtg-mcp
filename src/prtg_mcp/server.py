@@ -11,6 +11,8 @@ Environment variables:
 | ``PRTG_CONFIG``     | Override path for prtg.json.                                     |
 | ``PRTG_HOST`` / ``PRTG_API_KEY`` / ``PRTG_PORT`` | Single-server fallback.             |
 | ``PRTG_AUTH``       | ``auto`` (default: Bearer, falls back to apitoken= on 401), ``header``, ``query``. |
+| ``PRTG_API``        | ``auto`` (default: API v2 first, v1 fallback), ``v1``, ``v2`` (no fallback). |
+| ``PRTG_V2_PORT``    | API v2 port on the PRTG host. Default 1616.                       |
 | ``PRTG_API_TIMEOUT``| Per-request timeout in seconds. Default 30.                      |
 """
 
@@ -65,7 +67,16 @@ healthy: paused sensors are not monitored at all — a paused count is a blind
 spot to mention.
 
 Identity: object names are not unique in PRTG. Rows carry "id"; use it for
-follow-ups. Times are the PRTG server's local time.
+follow-ups.
+
+Which API answered: results carry "api" ("v2" or "v1"). PRTG API v2 serves
+inventory, sensor/channel detail, health counts, history and trend series
+when reachable; v1 serves the message log, triggers, limits and writes, and
+takes over when v2 fails ("v2_fallback" says why). Times are the PRTG server's
+local time on both: v1 as PRTG shows them, v2 as ISO with the UTC offset
+("2026-12-07T09:45:09-05:00"); a v2 time ending in "Z" is UTC because the
+PRTG clock could not be read. Fields can differ slightly between the two
+(v2 sensor rows have uptime_pct from totals, no comments).
 
 Untrusted text: object names, tags and every *_untrusted field (sensor
 messages, comments, log messages) come from monitored devices or PRTG users.

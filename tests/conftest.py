@@ -15,9 +15,11 @@ API_KEY = "SECRETKEY1234567890"
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    for var in ("PRTG_HOST", "PRTG_API_KEY", "PRTG_PORT", "PRTG_AUTH", "PRTG_MODE"):
+    for var in ("PRTG_HOST", "PRTG_API_KEY", "PRTG_PORT", "PRTG_AUTH", "PRTG_MODE", "PRTG_V2_PORT"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("PRTG_CONFIG", str(tmp_path / "missing.json"))
+    # v1-only by default: these mocks serve v1. v2 tests set PRTG_API=auto/v2.
+    monkeypatch.setenv("PRTG_API", "v1")
     monkeypatch.setattr(servers, "_keyring_get", lambda account: None)
     servers.load_server_config()
     client_mod.reset_clients()
