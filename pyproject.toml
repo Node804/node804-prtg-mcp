@@ -36,6 +36,7 @@ name = "Michael Pope"
 
 [project.scripts]
 node804-prtg = "prtg_mcp.server:main"
+node804-prtg-setup = "prtg_mcp.setup:main"
 
 [project.optional-dependencies]
 dev = [

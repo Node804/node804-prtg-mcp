@@ -41,7 +41,8 @@ async def system_status(client: PRTGClient) -> dict[str, Any]:
     }
 
 
-async def _probe(client: PRTGClient) -> dict[str, Any]:
+async def probe_connectivity(client: PRTGClient) -> dict[str, Any]:
+    """Read-only connection test, shared by ``check_connectivity`` and the setup CLI."""
     result: dict[str, Any] = {"server": client.server.name, "url": client.server.base_url}
     try:
         result["status"] = await system_status(client)
@@ -137,7 +138,7 @@ def register_status_tools(ctx: ToolContext, *, audit_sink: AuditSink) -> None:
         Zero visible sensors with a working key means the key's PRTG user lacks
         read rights on the device tree.
         """
-        result = await call(ctx, server, _probe)
+        result = await call(ctx, server, probe_connectivity)
         if isinstance(result, dict) and "error" in result and "reachable" not in result:
             return {"reachable": False, **result}
         return result

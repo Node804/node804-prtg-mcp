@@ -50,6 +50,7 @@ instructions.
 | Auth | v1 sends a Bearer header and falls back to `apitoken=` on 401 (`PRTG_AUTH=auto`), with a warning. v2 always uses the Bearer header. | `client.py`; `test_auto_auth_falls_back_to_query_on_401`, `test_header_auth_keeps_key_out_of_url` |
 | Writes | Registered only in `standard` mode. Each write resolves the target, refuses no-ops (resume when not paused, acknowledge when not down) and reads back `status_after`. | `tools/actions.py`; `test_standard_mode_adds_writes_and_nothing_higher`, `test_timed_pause_uses_pauseobjectfor_and_verifies`, `test_resume_refuses_unpaused`, `test_acknowledge_refuses_non_down` |
 | Diagnostics | `check_connectivity` reports v1 status and probes, plus `api_v2` (reachable, versions, object counts). `server_status` shows the API mode and each session's v2 state. | `tools/status.py`; `test_check_connectivity_reports_v2`, `test_check_connectivity_v2_unreachable`, `test_server_status_shows_api_mode` |
+| Setup command | `node804-prtg-setup` adds, updates, lists, tests and removes servers. Keys are prompted, stored in the OS keychain and read back; without a working keychain nothing is saved. A damaged `prtg.json` is refused, not overwritten. Covered by mocked tests; `test` has not been run against a live PRTG. | `setup.py`, `config/servers.py`; `tests/test_setup.py` |
 
 ## Configuration and dependencies
 
@@ -62,8 +63,10 @@ instructions.
   `PRTG_TLS_VERIFY` and `PRTG_TLS_CA`, `PRTG_API_TIMEOUT`,
   `PRTG_MAX_CONCURRENCY`, `PRTG_AUDIT_LOG`, `PRTG_CONFIG`. Their defaults are
   listed in the README.
-- **API key:** read from the OS keychain (`prtg-mcp` service), or from
-  `PRTG_API_KEY` for a single env-configured server.
+- **API key:** per server, the first found of: its keychain entry (`prtg-mcp`
+  service), the shared `__default__` entry, then `PRTG_API_KEY`. An `api_key` in
+  `prtg.json` is moved to the keychain on load and removed from the file;
+  without a keychain it is used from the file, with a warning.
 - **TLS:** verified by default. For an internal CA, set `PRTG_TLS_CA` rather
   than turning verification off. v2 needs the same CA as v1.
 

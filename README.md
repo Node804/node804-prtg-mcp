@@ -73,7 +73,7 @@ package from PyPI on first run and caches it. Pin the version, so upgrades
 happen only when you choose:
 
 ```powershell
-uvx node804-prtg==2.0.0
+uvx node804-prtg==2.1.0
 ```
 
 **Option B: pip.**
@@ -105,7 +105,7 @@ On Windows, a pip or venv install puts the command at
 path or run it through `uvx`:
 
 ```powershell
-claude mcp add prtg -- uvx node804-prtg==2.0.0
+claude mcp add prtg -- uvx node804-prtg==2.1.0
 ```
 
 ## Configure
@@ -119,21 +119,39 @@ Settings > API Keys*).
 claude mcp add prtg -e PRTG_HOST=prtg.example.local -e PRTG_API_KEY=<key> -- node804-prtg
 ```
 
-**Keychain (recommended):** `~/.config/prtg-mcp/prtg.json`
+**Setup command (recommended):** it asks for the API key and stores it in the
+OS keychain (Windows Credential Manager, macOS Keychain, or Linux Secret
+Service), never in a file:
+
+```powershell
+node804-prtg-setup add main prtg.example.local
+node804-prtg-setup test main
+```
+
+With `uvx`, run it as
+`uvx --from node804-prtg==2.1.0 node804-prtg-setup add main prtg.example.local`.
+If the command isn't found, use `python -m prtg_mcp.setup`.
+
+`list` shows the servers and where each key comes from; `remove <name>`
+deletes a server and its stored key; `add <name> <host> --key` replaces a key;
+`defaults --key` stores one key shared by every server without its own. `--key`
+takes no value: it always prompts. Restart the server after a change.
+
+Servers are saved in `~/.config/prtg-mcp/prtg.json`, which you can also edit by
+hand:
 
 ```json
 { "servers": [ { "name": "main", "host": "prtg.example.local" } ] }
 ```
 
-```powershell
-keyring set prtg-mcp main
-```
+Keys use the keychain service `prtg-mcp`, with the server name (or
+`__default__` for the shared one) as the account, so `keyring set prtg-mcp main`
+still works. For each server the order is its own key, the shared key, then
+`PRTG_API_KEY`. An `api_key` placed in `prtg.json` is moved to the keychain the
+next time the server starts. On a machine with no keychain, use `PRTG_API_KEY`;
+the setup command will not save a key in plain text.
 
-`keyring` comes with a pip install. With `uvx`, run it as
-`uvx keyring set prtg-mcp main`.
-
-`keyring set prtg-mcp __default__` stores one key shared by every server
-entry. `host` may be `http://…` for a PRTG core without HTTPS (not
+`host` may be `http://…` for a PRTG core without HTTPS (not
 recommended), and `port` is optional. `v2_port` (default 1616) is where PRTG
 API v2 listens on the same host; it is always HTTPS.
 
