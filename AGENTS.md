@@ -35,7 +35,8 @@ which is gitignored and must never be committed. Optional git hook:
 | `client.py` | `PRTGClient` (async httpx): v1 `table()`, `get_json()`, `historic()`, `action()`; v2 `v2_get()`, `v2_list()`, `v2_usable()`; `server_offset()` (PRTG clock); `PRTGError(kind)` |
 | `v2.py` | Pure v2 rules: status tokens, `normalize_object()` (v2 object → v1-shaped row), substring `matches()`, time series, `format_time()` (PRTG server zone) |
 | `tools/_v2.py` | `prefer_v2(client, v2_fn, v1_fn)` (try v2, fall back, label `api`), v2 lookup, last values, sensor channels |
-| `config/servers.py` | `prtg.json` + keyring (`prtg-mcp` service) + env fallback |
+| `config/servers.py` | `prtg.json` + keyring (`prtg-mcp` service) + env fallback; writers used only by the setup CLI |
+| `setup.py` | `node804-prtg-setup`: operator CLI for servers and keys. Never exposed as MCP tools |
 | `prtg.py` | Status codes/aliases, column lists, `normalize_row()` |
 | `_redact.py` | Scrubs `apitoken=`, Bearer headers, the literal key |
 | `tools/_common.py` | `ToolContext`, `call()`, `project()`, `page()`, `resolve_one()`, `channel_limits()` |

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import keyring
 import pytest
 
 from prtg_mcp import client as client_mod
@@ -13,14 +14,24 @@ BASE = "https://prtg.test"
 API_KEY = "SECRETKEY1234567890"
 
 
+@pytest.fixture
+def keychain() -> dict[tuple[str, str], str]:
+    """In-memory OS keychain, so no test can touch the real one."""
+    return {}
+
+
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+def _clean_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, keychain: dict[tuple[str, str], str]
+) -> None:
     for var in ("PRTG_HOST", "PRTG_API_KEY", "PRTG_PORT", "PRTG_AUTH", "PRTG_MODE", "PRTG_V2_PORT"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("PRTG_CONFIG", str(tmp_path / "missing.json"))
     # v1-only by default: these mocks serve v1. v2 tests set PRTG_API=auto/v2.
     monkeypatch.setenv("PRTG_API", "v1")
-    monkeypatch.setattr(servers, "_keyring_get", lambda account: None)
+    monkeypatch.setattr(keyring, "get_password", lambda s, a: keychain.get((s, a)))
+    monkeypatch.setattr(keyring, "set_password", lambda s, a, p: keychain.update({(s, a): p}))
+    monkeypatch.setattr(keyring, "delete_password", lambda s, a: keychain.pop((s, a)))
     servers.load_server_config()
     client_mod.reset_clients()
 

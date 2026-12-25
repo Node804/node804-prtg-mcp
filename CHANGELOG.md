@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.0 (unreleased)
+
+- `node804-prtg-setup` manages PRTG servers (`add`, `defaults`, `list`, `test`,
+  `remove`), prompts for API keys and stores them in the OS keychain. Existing
+  `prtg.json` files and `keyring set` entries keep working.
+- An `api_key` found in plain text in `prtg.json` is moved to the keychain on
+  load and removed from the file. It was ignored before. Without a keychain it
+  is used from the file, with a warning.
+
 ## 2.0.0 — 2026-12-09
 
 Rebuilt on the node804 suite layout (hpe-msa / vcenter pattern). Breaking:
